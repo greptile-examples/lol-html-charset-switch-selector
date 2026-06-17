@@ -42,6 +42,11 @@ impl AsciiCompatibleEncoding {
     pub fn utf_8() -> Self {
         Self(encoding_rs::UTF_8)
     }
+
+    #[must_use]
+    pub(crate) fn get(self) -> &'static Encoding {
+        self.0
+    }
 }
 
 impl From<AsciiCompatibleEncoding> for &'static Encoding {
@@ -161,7 +166,8 @@ impl<'h, O: OutputSink, H: HandlerTypes> HtmlRewriter<'h, O, H> {
             settings.memory_settings.preallocated_parsing_buffer_size;
         let strict = settings.strict;
 
-        let encoding = SharedEncoding::new(settings.encoding);
+        let encoding = settings.encoding;
+        let next_encoding = SharedEncoding::default();
 
         let memory_limiter =
             SharedMemoryLimiter::new(settings.memory_settings.max_allowed_memory_usage);
@@ -170,12 +176,13 @@ impl<'h, O: OutputSink, H: HandlerTypes> HtmlRewriter<'h, O, H> {
             transform_controller: HtmlRewriteController::from_settings(
                 settings,
                 &memory_limiter,
-                &encoding,
+                &next_encoding,
             ),
             output_sink,
             preallocated_parsing_buffer_size,
             memory_limiter,
             encoding,
+            next_encoding,
             strict,
         });
 
@@ -251,7 +258,7 @@ fn handler_adjust_charset_on_meta_tag<'h, H: HandlerTypes>(
 
         if let Some(charset) = charset {
             found = true;
-            encoding.set(charset);
+            let _ = encoding.set(charset);
         }
 
         Ok(())
@@ -319,7 +326,7 @@ mod tests {
     use crate::html::TextType;
     use crate::html_content::ContentType;
     use crate::test_utils::{ASCII_COMPATIBLE_ENCODINGS, NON_ASCII_COMPATIBLE_ENCODINGS, Output};
-    use encoding_rs::Encoding;
+    use encoding_rs::{Encoding, WINDOWS_1252};
     use itertools::Itertools;
     use static_assertions::assert_impl_all;
     use std::convert::TryInto;
@@ -794,6 +801,81 @@ mod tests {
     }
 
     #[test]
+    fn test_charset_switch_latency() {
+        let html = b"<title>\xC3\xB0</title>\xC3\xB0<meta charset=latin1 attr='\xC3\xB0'>\xF0<meta attr='\xF0'>\xF0";
+
+        struct Sink {
+            out: Vec<u8>,
+            charsets: Vec<(usize, AsciiCompatibleEncoding)>,
+        }
+
+        impl OutputSink for &mut Sink {
+            fn handle_chunk(&mut self, chunk: &[u8]) {
+                self.out.extend_from_slice(chunk);
+            }
+
+            fn set_encoding(&mut self, enc: AsciiCompatibleEncoding) {
+                self.charsets.push((self.out.len(), enc));
+            }
+        }
+
+        let mut sink = Sink {
+            out: Vec::with_capacity(html.len()),
+            charsets: vec![],
+        };
+
+        let mut rewriter = HtmlRewriter::new(
+            Settings {
+                element_content_handlers: vec![element!("[attr]", |el| {
+                    assert_eq!(el.get_attribute("attr").unwrap(), "ð");
+                    Ok(())
+                })],
+                document_content_handlers: vec![doc_text!(|text| {
+                    assert!(matches!(text.as_str(), "ð" | ""));
+                    Ok(())
+                })],
+                encoding: AsciiCompatibleEncoding::utf_8(),
+                adjust_charset_on_meta_tag: true,
+                ..Default::default()
+            },
+            &mut sink,
+        );
+
+        rewriter.write(html).unwrap();
+        rewriter.end().unwrap();
+
+        assert_eq!(html, sink.out.as_slice());
+        assert_eq!(
+            &[
+                (0, AsciiCompatibleEncoding::utf_8()),
+                (50, WINDOWS_1252.try_into().unwrap())
+            ],
+            sink.charsets.as_slice()
+        );
+    }
+
+    #[test]
+    fn test_flush_before_charset_switch() {
+        let html = b"<head>\xC3<meta charset=latin1>\xB0</head>";
+        let rewritten = rewrite_html_bytes(
+            html,
+            Settings {
+                document_content_handlers: vec![doc_text!(|text| {
+                    assert_ne!(text.as_str(), "ð");
+                    Ok(())
+                })],
+                encoding: AsciiCompatibleEncoding::utf_8(),
+                adjust_charset_on_meta_tag: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            "<head>ï¿½<meta charset=latin1>°</head>",
+            rewritten.iter().map(|&c| char::from(c)).collect::<String>()
+        );
+    }
+
+    #[test]
     fn test_rewrite_adjust_charset_on_meta_tag_attribute_content_type() {
         use crate::html_content::{ContentType, TextChunk};
 
@@ -814,11 +896,11 @@ mod tests {
 
         let expected: Vec<u8> = html
             .iter()
-            .copied()
             .flat_map(|c| match c {
-                b'!' => vec![b'!', b'!', b'!'],
-                c => vec![c],
+                b'!' => b"!!!",
+                c => std::slice::from_ref(c),
             })
+            .copied()
             .collect();
 
         let transformed_no_charset_adjustment: Vec<u8> = rewrite_html_bytes(
